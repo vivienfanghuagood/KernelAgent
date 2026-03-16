@@ -152,7 +152,17 @@ _ROCM_COMMON_GUIDANCE = """\
 - Use torch.cuda.synchronize() for synchronization (works on ROCm)
 - Do NOT use CUDA-specific intrinsics or inline PTX assembly
 - Do NOT use tl.inline_asm_elementwise with PTX — it will not compile on ROCm
-- Do NOT reference sm_XX compute capabilities; AMD uses GFX ISA naming"""
+- Do NOT reference sm_XX compute capabilities; AMD uses GFX ISA naming
+
+**@triton.autotune usage rules** (IMPORTANT — wrong usage will crash):
+- Only put parameters that vary between configs into triton.Config dicts
+  (e.g. BLOCK_SIZE, BLOCK_M, BLOCK_N). These MUST be tl.constexpr params.
+- Runtime arguments (pointers, n_elements, strides, etc.) must NOT appear
+  in Config dicts — they are passed positionally from the wrapper.
+- Use `key=[...]` to list which runtime arguments trigger re-tuning
+  (e.g. `key=['n_elements']`).
+- In the wrapper, use `grid = lambda META: (...)` and reference META for
+  autotuned constexpr values like META['BLOCK_SIZE']."""
 
 # ---- CDNA-specific text ----
 
@@ -173,19 +183,47 @@ _CDNA_ARCH_GUIDANCE = """\
 _CDNA_KERNEL_GUIDANCE = """\
 ## AMD CDNA ({gfx}) Specific Optimizations
 
-1. **Device Context**: Use 'cuda' — PyTorch ROCm maps this to HIP automatically
-2. **Wavefront Size**: CDNA uses wavefront size of **64** (not 32)
-   - This means tl.arange(0, BLOCK_SIZE) with BLOCK_SIZE=64 fills one wavefront
-   - num_warps=4 → 4×64 = 256 threads total
-3. **Thread Configuration**:
-   - num_warps: 1, 2, or 4 (each warp = 64 threads)
-   - BLOCK_SIZE: prefer 128, 256 for compute-heavy kernels
+1. **Device Context**: Use 'cuda' — PyTorch ROCm maps this to HIP automatically.
+2. **Wavefront Size**: CDNA uses wavefront size of **64** (not 32).
+   - tl.arange(0, 64) fills exactly one wavefront.
+   - num_warps=4 → 4×64 = 256 threads total.
+3. **MANDATORY — use @triton.autotune**: Do NOT hardcode a single BLOCK_SIZE.
+   Always decorate the kernel with @triton.autotune so Triton benchmarks
+   multiple configurations at runtime. Example configs for CDNA:
+   ```
+   @triton.autotune(
+       configs=[
+           triton.Config({{'BLOCK_SIZE': 64}},  num_warps=2, num_stages=2),
+           triton.Config({{'BLOCK_SIZE': 128}}, num_warps=2, num_stages=3),
+           triton.Config({{'BLOCK_SIZE': 256}}, num_warps=4, num_stages=3),
+           triton.Config({{'BLOCK_SIZE': 512}}, num_warps=4, num_stages=4),
+       ],
+       key=['n_elements'],   # re-tune when problem size changes
+   )
+   ```
+   For 2-D kernels (softmax, layernorm, etc.) tune over BLOCK_SIZE and
+   num_warps at minimum.
 4. **Matrix Cores**: CDNA has MFMA matrix cores (fp16/bf16/int8).
-   Triton can auto-use them for tl.dot operations — prefer tl.dot for GEMMs
-5. **Memory**: HBM — high bandwidth, optimise for coalesced 128-byte accesses
-6. **Data Types**: fp32, fp16, bf16 fully supported; fp8 on MI300 (gfx94x)
-7. **No PTX**: Do NOT use inline PTX or CUDA-specific intrinsics
-8. **Atomics**: Standard tl.atomic_add/tl.atomic_max work; avoid CUDA-specific ones"""
+   Triton auto-uses them for tl.dot — prefer tl.dot for GEMMs.
+5. **Memory**: HBM with very high bandwidth.
+   - Coalesce accesses to 128-byte boundaries.
+   - **For softmax / layernorm: use the online 2-pass algorithm.**
+     Fuse max-finding and exp-sum into a SINGLE loop using the
+     online-softmax recurrence (rescale accumulator when max changes),
+     then one normalisation pass. This reads global memory twice, not
+     three times. Pseudocode for the fused first loop:
+     ```
+     m_i = -inf; d_i = 0.0
+     for block in row:
+         x = tl.load(block)
+         m_new = tl.maximum(m_i, tl.max(x))
+         d_i = d_i * tl.exp(m_i - m_new) + tl.sum(tl.exp(x - m_new))
+         m_i = m_new
+     ```
+   - Use `num_stages=2` or higher to overlap loads with compute.
+6. **Data Types**: fp32, fp16, bf16 fully supported; fp8 on MI300 (gfx94x).
+7. **No PTX**: Do NOT use inline PTX or CUDA-specific intrinsics.
+8. **Atomics**: Standard tl.atomic_add / tl.atomic_max work; avoid CUDA-specific ones."""
 
 # ---- RDNA-specific text ----
 
@@ -206,19 +244,50 @@ _RDNA_ARCH_GUIDANCE = """\
 _RDNA_KERNEL_GUIDANCE = """\
 ## AMD RDNA ({gfx}) Specific Optimizations
 
-1. **Device Context**: Use 'cuda' — PyTorch ROCm maps this to HIP automatically
-2. **Wavefront Size**: RDNA uses wavefront size of **32** (same as NVIDIA)
-3. **Thread Configuration**:
-   - num_warps: 2, 4, or 8 work well
-   - BLOCK_SIZE: prefer 64, 128, or 256
-   - Avoid BLOCK_SIZE > 512 — RDNA CUs have limited occupancy
-4. **Matrix Ops**: RDNA3+ has WMMA for fp16/bf16 (smaller tiles than CDNA MFMA).
-   On RDNA1/2 there are no hardware matrix units — use standard ALU
-5. **Memory**: GDDR6/GDDR7, lower bandwidth than HBM.  Keep working sets
-   small to exploit L1/L2 cache (L2 typically 4–8 MB)
-6. **Data Types**: fp32, fp16, bf16 supported. fp8 support varies by generation
-7. **No PTX**: Do NOT use inline PTX or CUDA-specific intrinsics
-8. **Atomics**: Standard tl.atomic_add/tl.atomic_max work; avoid CUDA-specific ones"""
+1. **Device Context**: Use 'cuda' — PyTorch ROCm maps this to HIP automatically.
+2. **Wavefront Size**: RDNA uses wavefront size of **32** (same as NVIDIA).
+3. **MANDATORY — use @triton.autotune**: Do NOT hardcode a single BLOCK_SIZE.
+   Always decorate the kernel with @triton.autotune so Triton benchmarks
+   multiple configurations at runtime. Example configs for RDNA:
+   ```
+   @triton.autotune(
+       configs=[
+           triton.Config({{'BLOCK_SIZE': 64}},  num_warps=2, num_stages=2),
+           triton.Config({{'BLOCK_SIZE': 128}}, num_warps=4, num_stages=2),
+           triton.Config({{'BLOCK_SIZE': 256}}, num_warps=4, num_stages=3),
+           triton.Config({{'BLOCK_SIZE': 512}}, num_warps=8, num_stages=3),
+       ],
+       key=['n_elements'],   # re-tune when problem size changes
+   )
+   ```
+   For 2-D kernels (softmax, layernorm, etc.) tune over BLOCK_SIZE and
+   num_warps at minimum.
+4. **Memory — minimise global-memory passes**:
+   - RDNA uses GDDR6/GDDR7 with lower bandwidth than HBM.
+   - **For softmax / layernorm: use the online 2-pass algorithm.**
+     Fuse the max-finding and exp-sum into a SINGLE loop using the
+     online-softmax recurrence, then do one final normalisation pass.
+     This reads global memory **twice** instead of three times.
+     Pseudocode for the fused first loop:
+     ```
+     m_i = -inf          # running max
+     d_i = 0.0           # running sum of exp
+     for block_start in range(0, n_cols, BLOCK_SIZE):
+         x = tl.load(...)
+         m_new = tl.maximum(m_i, tl.max(x, axis=0))
+         # rescale old accumulator when max changes
+         d_i = d_i * tl.exp(m_i - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
+         m_i = m_new
+     ```
+     Then a second loop normalises: `out = exp(x - m_i) / d_i`.
+   - Keep working sets small to exploit L1/L2 cache (L2 ≈ 4–8 MB).
+   - Use `num_stages=2` or `3` in triton.Config to overlap loads and
+     compute via software pipelining.
+5. **Matrix Ops**: RDNA3+ has WMMA for fp16/bf16 (smaller tiles than
+   CDNA MFMA). On RDNA1/2 there are no hardware matrix units.
+6. **Data Types**: fp32, fp16, bf16 supported. fp8 support varies by generation.
+7. **No PTX**: Do NOT use inline PTX or CUDA-specific intrinsics.
+8. **Atomics**: Standard tl.atomic_add / tl.atomic_max work; avoid CUDA-specific ones."""
 
 # ---- fallback when arch cannot be detected ----
 
@@ -234,15 +303,20 @@ Write portable code that works on both CDNA (wavefront 64) and RDNA (wavefront 3
 _ROCM_GENERIC_KERNEL_GUIDANCE = """\
 ## AMD ROCm Generic Optimizations
 
-1. **Device Context**: Use 'cuda' — PyTorch ROCm maps this to HIP automatically
+1. **Device Context**: Use 'cuda' — PyTorch ROCm maps this to HIP automatically.
 2. **Wavefront Size**: May be 32 (RDNA) or 64 (CDNA) depending on the GPU.
-   Do not hardcode either value in your kernel logic
-3. **Thread Configuration**:
-   - num_warps: 4 is a safe portable default
-   - BLOCK_SIZE: 128 or 256
-4. **Data Types**: fp32, fp16, bf16 are universally supported on ROCm
-5. **No PTX**: Do NOT use inline PTX assembly or CUDA-specific intrinsics
-6. **Atomics**: Use standard tl.atomic_add / tl.atomic_max"""
+   Do not hardcode either value in your kernel logic.
+3. **MANDATORY — use @triton.autotune**: Do NOT hardcode a single BLOCK_SIZE.
+   Always use @triton.autotune with configs covering BLOCK_SIZE 64–512 and
+   num_warps 2–8 so Triton can select the best at runtime.
+4. **Memory — minimise passes**: For reductions (softmax, layernorm) use
+   the **online 2-pass** algorithm: fuse max-finding and exp-sum into one
+   loop using `d_i = d_i * exp(m_old - m_new) + sum(exp(x - m_new))`,
+   then a second loop to normalise. This reads memory twice, not three times.
+   Use `num_stages=2` or `3` in triton.Config for software pipelining.
+5. **Data Types**: fp32, fp16, bf16 are universally supported on ROCm.
+6. **No PTX**: Do NOT use inline PTX assembly or CUDA-specific intrinsics.
+7. **Atomics**: Use standard tl.atomic_add / tl.atomic_max."""
 
 
 def _build_rocm_config() -> PlatformConfig:
